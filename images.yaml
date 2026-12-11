@@ -4,5 +4,7 @@
 "ghcr.io/immich-app/immich-server:release": "registry.cn-hangzhou.aliyuncs.com/shiau/immich-server:release"
 "ghcr.io/immich-app/immich-machine-learning:release-openvino": "registry.cn-hangzhou.aliyuncs.com/shiau/immich-machine-learning:release-openvino"
 "docker.io/valkey/valkey:9@sha256:8e8d64b405ce18f41b8e5ee20aa4687a8ed0022d1298f2ce31cdcf3a76e09411": "registry.cn-hangzhou.aliyuncs.com/shiau/valkey:9"
-"ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23": "registry.cn-hangzhou.aliyuncs.com/shiau/postgres:14-vectorchord0.4.3-pgvectors0.2.0"
+"ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23": "registry.cn-hangzhou.aliyuncs.com/shiau/immich-postgres:14-vectorchord0.4.3-pgvectors0.2.0"
 "gitea/gitea:latest": "registry.cn-hangzhou.aliyuncs.com/shiau/gitea:latest"
+"docker.io/gitea/runner:5-dind-rootless": "registry.cn-hangzhou.aliyuncs.com/shiau/runner:5-dind-rootless"
+"docker.gitea.com/runner-images:ubuntu-latest": "registry.cn-hangzhou.aliyuncs.com/shiau/runner-images:ubuntu-latest"
