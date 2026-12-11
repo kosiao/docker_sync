@@ -128,7 +128,7 @@ jobs:
             fi
           done < "$IMAGES_FILE"
 
-          if (( ${#duplicates[@]:-0} > 0 )); then
+          if (( ${#duplicates[@]} > 0 )); then
             printf '%s\n' "${!duplicates[@]}" > "$dup_file"
           fi
 
