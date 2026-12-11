@@ -1,0 +1,213 @@
+name: Docker
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-sync-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+  ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+  ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+  ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+  IMAGES_FILE: images.txt
+  CONTAINERD_PATH: /var/lib/containerd
+  MIN_FREE_MB: "10240"
+
+jobs:
+  sync:
+    name: Sync images to Aliyun
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Show disk usage before reclaim
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::group::Disk usage before reclaim"
+          df -hT
+          echo "::endgroup::"
+
+      # Docker 29 使用 containerd 作为镜像存储后端，
+      # 实际写入 /var/lib/containerd，因此扩容目标必须指向该路径。
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 2048
+          swap-size-mb: 128
+          remove-dotnet: "true"
+          remove-haskell: "true"
+          # 如仍空间不足，可开启以下项进一步清理
+          # remove-android: "true"
+          # remove-codeql: "true"
+          build-mount-path: "/var/lib/containerd/"
+
+      - name: Restart docker
+        shell: bash
+        run: sudo service docker restart
+
+      - name: Show disk usage after reclaim
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::group::Disk usage after reclaim"
+          df -hT
+          echo "::endgroup::"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Login to Aliyun registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$ALIYUN_REGISTRY_PASSWORD" \
+            | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
+
+      # 统计重名镜像名（不同命名空间下的同名镜像），
+      # 结果写入临时文件，供后续同步 step 读取。
+      - name: Compute duplicate image names
+        shell: bash
+        run: |
+          set -euo pipefail
+          dup_file="${RUNNER_TEMP:-/tmp}/duplicate_images.txt"
+          : > "$dup_file"
+
+          declare -A seen_ns
+          declare -A duplicates
+
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -z "$line" ]] && continue
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+
+            image=$(awk '{print $NF}' <<< "$line")
+            image="${image%%@*}"
+
+            image_name_tag="${image##*/}"
+            image_name="${image_name_tag%%:*}"
+
+            case "$(awk -F'/' '{print NF}' <<< "$image")" in
+              3) name_space=$(awk -F'/' '{print $2}' <<< "$image") ;;
+              2) name_space=$(awk -F'/' '{print $1}' <<< "$image") ;;
+              *) name_space="" ;;
+            esac
+            name_space="${name_space}_"
+
+            if [[ -n "${seen_ns[$image_name]:-}" && "${seen_ns[$image_name]}" != "$name_space" ]]; then
+              duplicates[$image_name]=1
+            else
+              seen_ns[$image_name]="$name_space"
+            fi
+          done < "$IMAGES_FILE"
+
+          if (( ${#duplicates[@]} > 0 )); then
+            printf '%s\n' "${!duplicates[@]}" > "$dup_file"
+          fi
+
+          echo "::group::Duplicate image names"
+          cat "$dup_file" || true
+          echo "::endgroup::"
+
+      - name: Sync each image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          dup_file="${RUNNER_TEMP:-/tmp}/duplicate_images.txt"
+          declare -A duplicates
+          if [[ -f "$dup_file" ]]; then
+            while IFS= read -r name; do
+              [[ -n "$name" ]] && duplicates[$name]=1
+            done < "$dup_file"
+          fi
+
+          ensure_free_space() {
+            local avail
+            avail=$(df -m "$CONTAINERD_PATH" 2>/dev/null | awk 'NR==2 {print $4}')
+            if [[ -z "$avail" ]]; then
+              avail=$(df -m / | awk 'NR==2 {print $4}')
+            fi
+            echo "Available space: ${avail}MB (threshold ${MIN_FREE_MB}MB)"
+            if (( avail < MIN_FREE_MB )); then
+              echo "Low disk space detected, pruning before pull..."
+              docker image prune -af || true
+              docker builder prune -af || true
+              docker system prune -f || true
+              df -hT
+            fi
+          }
+
+          cleanup_after_image() {
+            local img="$1" new_img="$2"
+            docker rmi "$img" || true
+            docker rmi "$new_img" || true
+            docker image prune -af || true
+            docker builder prune -af || true
+          }
+
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -z "$line" ]] && continue
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+
+            ensure_free_space
+
+            echo "::group::docker pull $line"
+            docker pull $line
+            echo "::endgroup::"
+
+            platform=$(awk -F'--platform[ =]' '{if (NF>1) print $2}' <<< "$line" | awk '{print $1}')
+            if [[ -z "$platform" ]]; then
+              platform_prefix=""
+            else
+              platform_prefix="${platform//\//_}_"
+            fi
+
+            image=$(awk '{print $NF}' <<< "$line")
+            image_name_tag="${image##*/}"
+            image_name="${image_name_tag%%:*}"
+
+            name_space=""
+            case "$(awk -F'/' '{print NF}' <<< "$image")" in
+              3) name_space=$(awk -F'/' '{print $2}' <<< "$image") ;;
+              2) name_space=$(awk -F'/' '{print $1}' <<< "$image") ;;
+            esac
+
+            name_space_prefix=""
+            if [[ -n "${duplicates[$image_name]:-}" && -n "$name_space" ]]; then
+              name_space_prefix="${name_space}_"
+            fi
+
+            image_name_tag="${image_name_tag%%@*}"
+            new_image="${ALIYUN_REGISTRY}/${ALIYUN_NAME_SPACE}/${platform_prefix}${name_space_prefix}${image_name_tag}"
+
+            echo "::group::docker tag $image $new_image"
+            docker tag "$image" "$new_image"
+            echo "::endgroup::"
+
+            echo "::group::docker push $new_image"
+            docker push "$new_image"
+            echo "::endgroup::"
+
+            echo "::group::cleanup for $line"
+            df -hT
+            cleanup_after_image "$image" "$new_image"
+            df -hT
+            echo "::endgroup::"
+          done < "$IMAGES_FILE"
+
+      - name: Show final disk usage
+        if: always()
+        shell: bash
+        run: |
+          echo "::group::Final disk usage"
+          df -hT
+          docker system df || true
+          echo "::endgroup::"
