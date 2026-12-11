@@ -1,4 +1,4 @@
-name: Sync docker images
+name: Sync images
 
 on:
   workflow_dispatch:
