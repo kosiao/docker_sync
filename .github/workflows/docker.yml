@@ -19,51 +19,26 @@ env:
   ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
   ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
   IMAGES_FILE: images.txt
-  CONTAINERD_PATH: /var/lib/containerd
-  MIN_FREE_MB: "10240"
 
 jobs:
   sync:
-    name: Sync images to Aliyun
+    name: Sync images to Aliyun via Skopeo
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - name: Show disk usage before reclaim
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "::group::Disk usage before reclaim"
-          df -hT
-          echo "::endgroup::"
-
-      # Docker 29 使用 containerd 作为镜像存储后端，
-      # 实际写入 /var/lib/containerd，因此扩容目标必须指向该路径。
-      - name: Maximize build space
-        uses: easimon/maximize-build-space@master
-        with:
-          root-reserve-mb: 2048
-          swap-size-mb: 128
-          remove-dotnet: "true"
-          remove-haskell: "true"
-          # 如仍空间不足，可开启以下项进一步清理
-          # remove-android: "true"
-          # remove-codeql: "true"
-          build-mount-path: "/var/lib/containerd/"
-
-      - name: Restart docker
-        shell: bash
-        run: sudo service docker restart
-
-      - name: Show disk usage after reclaim
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "::group::Disk usage after reclaim"
-          df -hT
-          echo "::endgroup::"
-
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Ensure skopeo is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null 2>&1; then
+            echo "skopeo not found, installing..."
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq skopeo
+          fi
+          skopeo --version
 
       - name: Check secrets presence
         shell: bash
@@ -84,13 +59,6 @@ jobs:
               echo "$name is set (length ${#val})"
             fi
           done
-
-      - name: Login to Aliyun registry
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "$ALIYUN_REGISTRY_PASSWORD" \
-            | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
 
       # 统计重名镜像名（不同命名空间下的同名镜像），
       # 结果写入临时文件，供后续同步 step 读取。
@@ -136,7 +104,7 @@ jobs:
           cat "$dup_file" || true
           echo "::endgroup::"
 
-      - name: Sync each image
+      - name: Sync each image via skopeo
         shell: bash
         run: |
           set -euo pipefail
@@ -149,55 +117,40 @@ jobs:
             done < "$dup_file"
           fi
 
-          ensure_free_space() {
-            local avail
-            avail=$(df -m "$CONTAINERD_PATH" 2>/dev/null | awk 'NR==2 {print $4}')
-            if [[ -z "$avail" ]]; then
-              avail=$(df -m / | awk 'NR==2 {print $4}')
-            fi
-            echo "Available space: ${avail}MB (threshold ${MIN_FREE_MB}MB)"
-            if (( avail < MIN_FREE_MB )); then
-              echo "Low disk space detected, pruning before pull..."
-              docker image prune -af || true
-              docker builder prune -af || true
-              docker system prune -f || true
-              df -hT
-            fi
-          }
-
-          cleanup_after_image() {
-            local img="$1" new_img="$2"
-            docker rmi "$img" || true
-            docker rmi "$new_img" || true
-            docker image prune -af || true
-            docker builder prune -af || true
-          }
+          success=0
+          failed=0
+          failed_items=()
 
           while IFS= read -r line || [[ -n "$line" ]]; do
             [[ -z "$line" ]] && continue
             [[ "$line" =~ ^[[:space:]]*# ]] && continue
 
-            ensure_free_space
-
-            echo "::group::docker pull $line"
-            docker pull $line
-            echo "::endgroup::"
-
+            # 解析 --platform（支持 --platform=xxx 和 --platform xxx 两种写法）
             platform=$(awk -F'--platform[ =]' '{if (NF>1) print $2}' <<< "$line" | awk '{print $1}')
             if [[ -z "$platform" ]]; then
               platform_prefix=""
+              platform_args=(--all)
             else
               platform_prefix="${platform//\//_}_"
+              os="${platform%%/*}"
+              arch="${platform##*/}"
+              platform_args=(--override-os "$os" --override-arch "$arch")
             fi
 
-            image=$(awk '{print $NF}' <<< "$line")
-            image_name_tag="${image##*/}"
+            # 取镜像全名（行内最后一个字段），去掉 digest 用于生成目标 tag
+            src_image=$(awk '{print $NF}' <<< "$line")
+            image_name_tag="${src_image##*/}"
             image_name="${image_name_tag%%:*}"
+            tag="${image_name_tag##*:}"
+            if [[ "$tag" == "$image_name_tag" ]]; then
+              tag="latest"
+            fi
 
+            # 解析命名空间
             name_space=""
-            case "$(awk -F'/' '{print NF}' <<< "$image")" in
-              3) name_space=$(awk -F'/' '{print $2}' <<< "$image") ;;
-              2) name_space=$(awk -F'/' '{print $1}' <<< "$image") ;;
+            case "$(awk -F'/' '{print NF}' <<< "$src_image")" in
+              3) name_space=$(awk -F'/' '{print $2}' <<< "$src_image") ;;
+              2) name_space=$(awk -F'/' '{print $1}' <<< "$src_image") ;;
             esac
 
             name_space_prefix=""
@@ -205,29 +158,32 @@ jobs:
               name_space_prefix="${name_space}_"
             fi
 
-            image_name_tag="${image_name_tag%%@*}"
-            new_image="${ALIYUN_REGISTRY}/${ALIYUN_NAME_SPACE}/${platform_prefix}${name_space_prefix}${image_name_tag}"
+            dest_image="${ALIYUN_REGISTRY}/${ALIYUN_NAME_SPACE}/${platform_prefix}${name_space_prefix}${image_name}:${tag}"
 
-            echo "::group::docker tag $image $new_image"
-            docker tag "$image" "$new_image"
-            echo "::endgroup::"
-
-            echo "::group::docker push $new_image"
-            docker push "$new_image"
-            echo "::endgroup::"
-
-            echo "::group::cleanup for $line"
-            df -hT
-            cleanup_after_image "$image" "$new_image"
-            df -hT
+            echo "::group::skopeo copy ${src_image} -> ${dest_image}"
+            echo "platform args: ${platform_args[*]}"
+            if skopeo copy \
+                "${platform_args[@]}" \
+                --retry-times 3 \
+                --dest-creds "${ALIYUN_REGISTRY_USER}:${ALIYUN_REGISTRY_PASSWORD}" \
+                "docker://${src_image}" \
+                "docker://${dest_image}"; then
+              echo "OK: ${src_image}"
+              success=$((success + 1))
+            else
+              echo "::error::FAILED: ${src_image}"
+              failed=$((failed + 1))
+              failed_items+=("${src_image}")
+            fi
             echo "::endgroup::"
           done < "$IMAGES_FILE"
 
-      - name: Show final disk usage
-        if: always()
-        shell: bash
-        run: |
-          echo "::group::Final disk usage"
-          df -hT
-          docker system df || true
+          echo "::group::Sync summary"
+          echo "success: ${success}"
+          echo "failed:  ${failed}"
+          if (( failed > 0 )); then
+            printf 'failed item: %s\n' "${failed_items[@]}"
+            echo "::endgroup::"
+            exit 1
+          fi
           echo "::endgroup::"
