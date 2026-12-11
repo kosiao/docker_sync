@@ -19,10 +19,12 @@ env:
   ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
   ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
   IMAGES_FILE: images.txt
+  TARGET_OS: linux
+  TARGET_ARCH: amd64
 
 jobs:
   sync:
-    name: Sync images to Aliyun via Skopeo
+    name: Sync images to Aliyun (amd64 only)
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -34,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v skopeo >/dev/null 2>&1; then
-            echo "skopeo not found, installing..."
+            echo "Installing skopeo..."
             sudo apt-get update -qq
             sudo apt-get install -y -qq skopeo
           fi
@@ -60,31 +62,31 @@ jobs:
             fi
           done
 
-      # 统计重名镜像名（不同命名空间下的同名镜像），
-      # 结果写入临时文件，供后续同步 step 读取。
       - name: Compute duplicate image names
         shell: bash
         run: |
           set -euo pipefail
-          dup_file="${RUNNER_TEMP:-/tmp}/duplicate_images.txt"
+          dup_file="${RUNNER_TEMP}/duplicate_images.txt"
           : > "$dup_file"
 
           declare -A seen_ns=()
           declare -A duplicates=()
 
           while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ -z "$line" ]] && continue
+            [[ -z "${line//[[:space:]]/}" ]] && continue
             [[ "$line" =~ ^[[:space:]]*# ]] && continue
 
-            image=$(awk '{print $NF}' <<< "$line")
+            # 取最后一个非空字段作为镜像
+            image=$(echo "$line" | awk '{print $NF}')
             image="${image%%@*}"
+            [[ -z "$image" ]] && continue
 
             image_name_tag="${image##*/}"
             image_name="${image_name_tag%%:*}"
 
-            case "$(awk -F'/' '{print NF}' <<< "$image")" in
-              3) name_space=$(awk -F'/' '{print $2}' <<< "$image") ;;
-              2) name_space=$(awk -F'/' '{print $1}' <<< "$image") ;;
+            case "$(echo "$image" | awk -F'/' '{print NF}')" in
+              3) name_space=$(echo "$image" | awk -F'/' '{print $2}') ;;
+              2) name_space=$(echo "$image" | awk -F'/' '{print $1}') ;;
               *) name_space="" ;;
             esac
             name_space="${name_space}_"
@@ -101,15 +103,15 @@ jobs:
           fi
 
           echo "::group::Duplicate image names"
-          cat "$dup_file" || true
+          cat "$dup_file" 2>/dev/null || true
           echo "::endgroup::"
 
-      - name: Sync each image via skopeo
+      - name: Sync each image via skopeo (amd64 only)
         shell: bash
         run: |
           set -euo pipefail
 
-          dup_file="${RUNNER_TEMP:-/tmp}/duplicate_images.txt"
+          dup_file="${RUNNER_TEMP}/duplicate_images.txt"
           declare -A duplicates=()
           if [[ -f "$dup_file" ]]; then
             while IFS= read -r name; do
@@ -122,35 +124,24 @@ jobs:
           failed_items=()
 
           while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ -z "$line" ]] && continue
+            [[ -z "${line//[[:space:]]/}" ]] && continue
             [[ "$line" =~ ^[[:space:]]*# ]] && continue
 
-            # 解析 --platform（支持 --platform=xxx 和 --platform xxx 两种写法）
-            platform=$(awk -F'--platform[ =]' '{if (NF>1) print $2}' <<< "$line" | awk '{print $1}')
-            if [[ -z "$platform" ]]; then
-              platform_prefix=""
-              platform_args=(--all)
-            else
-              platform_prefix="${platform//\//_}_"
-              os="${platform%%/*}"
-              arch="${platform##*/}"
-              platform_args=(--override-os "$os" --override-arch "$arch")
-            fi
+            # 强制只同步 amd64，忽略文件里可能写的 --platform
+            src_image=$(echo "$line" | awk '{print $NF}')
+            src_image="${src_image%%@*}"
+            [[ -z "$src_image" ]] && continue
 
-            # 取镜像全名（行内最后一个字段），去掉 digest 用于生成目标 tag
-            src_image=$(awk '{print $NF}' <<< "$line")
             image_name_tag="${src_image##*/}"
             image_name="${image_name_tag%%:*}"
             tag="${image_name_tag##*:}"
-            if [[ "$tag" == "$image_name_tag" ]]; then
-              tag="latest"
-            fi
+            [[ "$tag" == "$image_name_tag" ]] && tag="latest"
 
-            # 解析命名空间
+            # 解析命名空间（用于重名前缀）
             name_space=""
-            case "$(awk -F'/' '{print NF}' <<< "$src_image")" in
-              3) name_space=$(awk -F'/' '{print $2}' <<< "$src_image") ;;
-              2) name_space=$(awk -F'/' '{print $1}' <<< "$src_image") ;;
+            case "$(echo "$src_image" | awk -F'/' '{print NF}')" in
+              3) name_space=$(echo "$src_image" | awk -F'/' '{print $2}') ;;
+              2) name_space=$(echo "$src_image" | awk -F'/' '{print $1}') ;;
             esac
 
             name_space_prefix=""
@@ -158,12 +149,13 @@ jobs:
               name_space_prefix="${name_space}_"
             fi
 
-            dest_image="${ALIYUN_REGISTRY}/${ALIYUN_NAME_SPACE}/${platform_prefix}${name_space_prefix}${image_name}:${tag}"
+            # 目标镜像固定加 amd64 前缀（可选，也可不加）
+            dest_image="${ALIYUN_REGISTRY}/${ALIYUN_NAME_SPACE}/amd64_${name_space_prefix}${image_name}:${tag}"
 
-            echo "::group::skopeo copy ${src_image} -> ${dest_image}"
-            echo "platform args: ${platform_args[*]}"
+            echo "::group::skopeo copy ${src_image} -> ${dest_image} (linux/amd64)"
             if skopeo copy \
-                "${platform_args[@]}" \
+                --override-os "$TARGET_OS" \
+                --override-arch "$TARGET_ARCH" \
                 --retry-times 3 \
                 --dest-creds "${ALIYUN_REGISTRY_USER}:${ALIYUN_REGISTRY_PASSWORD}" \
                 "docker://${src_image}" \
@@ -178,7 +170,7 @@ jobs:
             echo "::endgroup::"
           done < "$IMAGES_FILE"
 
-          echo "::group::Sync summary"
+          echo "::group::Sync summary (amd64 only)"
           echo "success: ${success}"
           echo "failed:  ${failed}"
           if (( failed > 0 )); then
